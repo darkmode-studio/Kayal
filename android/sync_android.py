@@ -2,7 +2,11 @@
 """Sync the Kayal web app (/workspace/music-player) into the Capacitor www/ folder,
 re-applying the native-only patches (bridge script, https-radio on Android, no PWA/SW/install UI)."""
 import shutil,sys,os
-SRC='/workspace/music-player';DST='/workspace/android-build/kayal/www'
+from pathlib import Path
+BASE = Path(__file__).resolve().parent
+SRC = str(BASE.parent / 'web')
+DST = str(BASE / 'www')
+os.makedirs(DST, exist_ok=True)
 s=open(SRC+'/index.html',encoding='utf-8').read()
 def rep(old,new,cnt=1):
     global s

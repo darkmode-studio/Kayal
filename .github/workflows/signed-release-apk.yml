@@ -1,0 +1,88 @@
+name: Permanent signed Android APK
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  signed-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install required Android SDK packages
+        run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Prepare Capacitor
+        run: |
+          npm --prefix android ci
+          npm run android:sync
+      - name: Require original release keystore and pinned certificate
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          EXPECTED_CERT: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for value in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD EXPECTED_CERT; do
+            [[ -n "${!value:-}" ]] || { echo "::error::Missing signing configuration: $value"; exit 1; }
+          done
+          expected="$(printf '%s' "$EXPECTED_CERT" | tr -d ': ' | tr '[:upper:]' '[:lower:]')"
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
+          umask 077
+          keystore="$RUNNER_TEMP/android-release.jks"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          actual="$(keytool -exportcert -keystore "$keystore" -alias "$KEY_ALIAS" -storepass:env KEYSTORE_PASSWORD | sha256sum | cut -d' ' -f1)"
+          [[ "$actual" == "$expected" ]] || { echo "::error::Wrong permanent certificate"; exit 1; }
+          python3 - <<'PYPROPS'
+          import os
+          from pathlib import Path
+          def encode(value):
+              data = value.encode('utf-16-be')
+              return ''.join(chr(92)+'u%04x' % int.from_bytes(data[k:k+2], 'big') for k in range(0,len(data),2))
+          props = {
+              'storeFile': str(Path(os.environ['RUNNER_TEMP']) / 'android-release.jks'),
+              'storePassword': os.environ['KEYSTORE_PASSWORD'],
+              'keyAlias': os.environ['KEY_ALIAS'],
+              'keyPassword': os.environ['KEY_PASSWORD'],
+          }
+          Path('android/android/keystore.properties').write_text(''.join(k+'='+encode(v)+chr(10) for k,v in props.items()), encoding='ascii')
+          PYPROPS
+      - name: Build signed release APK
+        run: cd android/android && bash ./gradlew --no-daemon :app:assembleRelease
+      - name: Verify release APK certificate
+        env:
+          EXPECTED_CERT: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected="$(printf '%s' "$EXPECTED_CERT" | tr -d ': ' | tr '[:upper:]' '[:lower:]')"
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
+          signer="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)"
+          shopt -s nullglob
+          apks=(android/android/app/build/outputs/apk/release/*.apk)
+          (( ${#apks[@]} > 0 ))
+          mkdir -p signed-output
+          for apk in "${apks[@]}"; do
+            actual="$("$signer" verify --print-certs "$apk" | sed -n 's/^Signer #[0-9]* certificate SHA-256 digest: //p' | tr '[:upper:]' '[:lower:]')"
+            [[ "$actual" == "$expected" ]] || { echo "::error::APK certificate mismatch"; exit 1; }
+            cp "$apk" signed-output/
+          done
+      - name: Remove runner-only signing files
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/android-release.jks" "android/android/keystore.properties"
+      - name: Upload verified APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kayal-signed-release
+          path: signed-output/*.apk
+          if-no-files-found: error
