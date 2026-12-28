@@ -27,6 +27,7 @@ jobs:
         run: |
           npm --prefix android ci || npm --prefix android install
           python3 android/sync_android.py || true
+          mkdir -p android/www && cp -r web/* android/www/
           cd android && npx cap sync android
 
       - name: Build Debug APK
@@ -42,6 +43,7 @@ jobs:
           ls -lh dist/
 
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: Kayal-apks
           path: dist/*.apk
